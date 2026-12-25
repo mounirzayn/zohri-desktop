@@ -1,6 +1,6 @@
 // Zohri IPTV pour ordinateur : une fenêtre qui affiche l'app Zohri hébergée sur le serveur.
 // Les mises à jour de l'app arrivent donc toutes seules, sans réinstaller.
-const { app, BrowserWindow, ipcMain, session, shell, powerSaveBlocker, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, session, shell, powerSaveBlocker, Menu, dialog, net } = require('electron');
 const path = require('path');
 const os = require('os');
 const { machineIdSync } = require('node-machine-id');
@@ -108,6 +108,59 @@ ipcMain.handle('zohri:film', async (_e, { url, ua }) => {
 });
 ipcMain.on('zohri:filmstop', () => killCurrent());
 
+// ---------- Mises à jour automatiques ----------
+// Windows : la nouvelle version se télécharge en arrière-plan, puis s'installe (tout de suite si rien ne joue, sinon à la fermeture).
+// Mac (app non signée par Apple, pas d'installation automatique possible) : on propose le téléchargement.
+const UPDATE_URL = 'https://github.com/mounirzayn/zohri-desktop/releases/download/desktop';
+const newer = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; };
+let macAsked = false;
+function setupUpdates() {
+  if (!app.isPackaged) return;
+  if (process.platform === 'win32') {
+    let autoUpdater;
+    try { ({ autoUpdater } = require('electron-updater')); } catch { return; }
+    autoUpdater.autoDownload = true;
+    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.on('error', () => {});
+    autoUpdater.on('update-downloaded', async (info) => {
+      if (blocker !== null || !win) return; // un film ou une chaîne en cours : installation à la fermeture
+      const r = await dialog.showMessageBox(win, {
+        type: 'info', buttons: ['Redémarrer maintenant', 'Plus tard'], defaultId: 0, cancelId: 1,
+        title: 'Zohri IPTV', message: `La nouvelle version de Zohri (${info.version}) est prête.`,
+        detail: 'Zohri redémarre en quelques secondes. Sinon, elle s\'installera à la prochaine fermeture.'
+      });
+      if (r.response === 0) autoUpdater.quitAndInstall(true, true);
+    });
+    const check = () => autoUpdater.checkForUpdates().catch(() => {});
+    setTimeout(check, 15000);
+    setInterval(check, 6 * 3600 * 1000);
+  } else if (process.platform === 'darwin') {
+    const check = () => {
+      if (macAsked) return;
+      const req = net.request(UPDATE_URL + '/latest-mac.yml');
+      let body = '';
+      req.on('response', (res) => {
+        res.on('data', (b) => { body += b; });
+        res.on('end', async () => {
+          const m = /^version:\s*['"]?([\d.]+)/m.exec(body);
+          if (!m || !newer(m[1], app.getVersion()) || !win) return;
+          macAsked = true;
+          const r = await dialog.showMessageBox(win, {
+            type: 'info', buttons: ['Télécharger', 'Plus tard'], defaultId: 0, cancelId: 1,
+            title: 'Zohri IPTV', message: `Une nouvelle version de Zohri (${m[1]}) est disponible.`,
+            detail: 'Télécharge-la, puis glisse Zohri dans Applications pour remplacer l\'ancienne.'
+          });
+          if (r.response === 0) shell.openExternal('https://zohriplayer.com/telecharger');
+        });
+      });
+      req.on('error', () => {});
+      req.end();
+    };
+    setTimeout(check, 15000);
+    setInterval(check, 6 * 3600 * 1000);
+  }
+}
+
 function setupNetwork() {
   const ses = session.defaultSession;
   // Aucune lecture de fichiers de l'ordinateur depuis l'app (sauf la page « pas de connexion » fournie avec l'app)
@@ -191,6 +244,7 @@ app.whenReady().then(() => {
   setupNetwork();
   startMediaServer();
   createWindow();
+  setupUpdates();
   app.on('activate', () => { if (!win) createWindow(); });
 });
 app.on('window-all-closed', () => app.quit());

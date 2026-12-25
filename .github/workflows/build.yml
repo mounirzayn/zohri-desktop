@@ -19,10 +19,10 @@ jobs:
         include:
           - os: windows-latest
             cmd: dist:win
-            file: dist/Zohri-Windows.exe
+            file: dist/Zohri-Windows.exe dist/Zohri-Windows.exe.blockmap dist/latest.yml
           - os: macos-latest
             cmd: dist:mac
-            file: dist/Zohri-Mac.dmg
+            file: dist/Zohri-Mac.dmg dist/latest-mac.yml
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -38,7 +38,12 @@ jobs:
         working-directory: .
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npm run ${{ matrix.cmd }}
+        run: |
+          npm run ${{ matrix.cmd }}
+          # Mac : fiche de version lue par l'app pour proposer la nouvelle version
+          if [ "${{ runner.os }}" = "macOS" ]; then echo "version: $(node -p "require('./package.json').version")" > dist/latest-mac.yml; fi
+          ls dist
+        shell: bash
       - name: Publier dans la Release « desktop »
         working-directory: .
         shell: bash
@@ -46,4 +51,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view desktop >/dev/null 2>&1 || gh release create desktop --title "Zohri pour ordinateur" --notes "Installeurs Windows et Mac de Zohri IPTV."
-          gh release upload desktop "${{ matrix.file }}" --clobber
+          gh release upload desktop ${{ matrix.file }} --clobber
