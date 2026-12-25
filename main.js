@@ -4,6 +4,9 @@ const { app, BrowserWindow, ipcMain, session, shell, powerSaveBlocker, Menu } = 
 const path = require('path');
 const os = require('os');
 const { machineIdSync } = require('node-machine-id');
+const http = require('http');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
 
 const APP_URL = process.env.ZOHRI_URL || 'https://tivora-api.onrender.com/app/';
 const APP_HOST = new URL(APP_URL).host;
@@ -30,6 +33,81 @@ ipcMain.on('zohri:playing', (_e, on) => {
   if (!on && blocker !== null) { powerSaveBlocker.stop(blocker); blocker = null; }
 });
 
+// ---------- Films que le navigateur ne sait pas lire (MKV, son AC3/E-AC3/DTS, HEVC...) ----------
+// ffmpeg, fourni avec l'app, convertit à la volée en MP4 lisible : la vidéo est recopiée telle quelle
+// (ou réencodée en H.264 si l'ordinateur ne la lit pas), le son passe en AAC stéréo.
+// Servi seulement à l'app, sur 127.0.0.1, avec une clé secrète tirée à chaque lancement.
+let FFMPEG = '';
+try { FFMPEG = require('ffmpeg-static').replace('app.asar', 'app.asar.unpacked'); } catch {}
+const MEDIA_KEY = crypto.randomBytes(16).toString('hex');
+let mediaPort = 0;
+let current = null; // un seul film à la fois : beaucoup d'abonnements n'acceptent qu'une connexion
+const okUrl = (u) => { try { return /^https?:$/.test(new URL(u).protocol); } catch { return false; } };
+const killCurrent = () => { if (current) { try { current.kill('SIGKILL'); } catch {} current = null; } };
+
+function probe(url, ua) {
+  return new Promise((resolve) => {
+    if (!FFMPEG) return resolve(null);
+    const p = spawn(FFMPEG, ['-hide_banner', '-nostdin', '-user_agent', ua || PLAYER_UA, '-rw_timeout', '15000000', '-i', url], { windowsHide: true });
+    let err = '';
+    const done = () => {
+      clearTimeout(t);
+      const d = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(err);
+      const duration = d ? (+d[1]) * 3600 + (+d[2]) * 60 + parseFloat(d[3]) : 0;
+      const v = /Stream #0:\d+[^:]*: Video: (\w+)/.exec(err);
+      const audio = [];
+      const re = /Stream #0:\d+(?:\[[^\]]*\])?(?:\((\w+)\))?[^:]*: Audio: (\w+)/g;
+      let m; while ((m = re.exec(err))) audio.push({ lang: m[1] || '', codec: m[2] });
+      resolve(v || audio.length ? { duration, video: v ? v[1] : '', audio } : null);
+    };
+    const t = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} }, 20000);
+    p.stderr.on('data', (b) => { err += b.toString(); if (err.length > 200000) err = err.slice(-200000); });
+    p.on('close', done);
+    p.on('error', () => { clearTimeout(t); resolve(null); });
+  });
+}
+
+function startMediaServer() {
+  const srv = http.createServer((req, res) => {
+    const q = new URL(req.url, 'http://127.0.0.1');
+    if (q.pathname !== '/film' || q.searchParams.get('k') !== MEDIA_KEY) { res.writeHead(404); return res.end(); }
+    const url = q.searchParams.get('u') || '';
+    if (!okUrl(url) || !FFMPEG) { res.writeHead(400); return res.end(); }
+    const ss = Math.max(0, Number(q.searchParams.get('ss')) || 0);
+    const a = Math.max(0, Math.floor(Number(q.searchParams.get('a')) || 0));
+    const full = q.searchParams.get('v') === 'h264';
+    const hevc = q.searchParams.get('vc') === 'hevc';
+    const ua = q.searchParams.get('ua') || PLAYER_UA;
+    killCurrent();
+    const args = ['-hide_banner', '-nostdin', '-loglevel', 'error', '-user_agent', ua,
+      '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_on_network_error', '1', '-reconnect_delay_max', '5', '-rw_timeout', '20000000'];
+    if (ss > 0) args.push('-ss', String(ss));
+    args.push('-i', url, '-map', '0:v:0?', '-map', `0:a:${a}?`, '-sn', '-dn');
+    if (full) args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p', '-g', '96');
+    else { args.push('-c:v', 'copy'); if (hevc) args.push('-tag:v', 'hvc1'); }
+    args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1');
+    const p = spawn(FFMPEG, args, { windowsHide: true });
+    current = p;
+    res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' });
+    p.stdout.pipe(res);
+    p.stderr.on('data', () => {});
+    const stop = () => { try { p.kill('SIGKILL'); } catch {} if (current === p) current = null; };
+    req.on('close', stop);
+    p.on('close', () => { if (current === p) current = null; try { res.end(); } catch {} });
+    p.on('error', () => { try { res.end(); } catch {} });
+  });
+  srv.listen(0, '127.0.0.1', () => { mediaPort = srv.address().port; });
+}
+
+ipcMain.handle('zohri:film', async (_e, { url, ua }) => {
+  if (!FFMPEG || !mediaPort || !okUrl(url)) return null;
+  killCurrent();
+  const info = await probe(url, ua);
+  if (!info) return null;
+  return { base: `http://127.0.0.1:${mediaPort}/film?k=${MEDIA_KEY}`, ...info };
+});
+ipcMain.on('zohri:filmstop', () => killCurrent());
+
 function setupNetwork() {
   const ses = session.defaultSession;
   // Aucune lecture de fichiers de l'ordinateur depuis l'app (sauf la page « pas de connexion » fournie avec l'app)
@@ -47,7 +125,7 @@ function setupNetwork() {
     const custom = h['X-Zohri-UA'] || h['x-zohri-ua'];
     delete h['X-Zohri-UA']; delete h['x-zohri-ua'];
     // Serveurs IPTV : user-agent de lecteur, et pas d'en-têtes de site web qui les font refuser
-    if (host && host !== APP_HOST && !/(^|\.)(googleapis|gstatic|stripe)\.com$/.test(host)) {
+    if (host && host !== APP_HOST && !/^127\.0\.0\.1(:|$)/.test(host) && !/(^|\.)(googleapis|gstatic|stripe)\.com$/.test(host)) {
       h['User-Agent'] = custom || PLAYER_UA;
       delete h['Origin']; delete h['origin']; delete h['Referer']; delete h['referer'];
       delete h['Sec-Fetch-Site']; delete h['Sec-Fetch-Mode']; delete h['Sec-Fetch-Dest'];
@@ -111,7 +189,9 @@ function createWindow() {
 app.whenReady().then(() => {
   if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
   setupNetwork();
+  startMediaServer();
   createWindow();
   app.on('activate', () => { if (!win) createWindow(); });
 });
 app.on('window-all-closed', () => app.quit());
+app.on('will-quit', killCurrent);

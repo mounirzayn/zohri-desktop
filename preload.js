@@ -6,5 +6,8 @@ contextBridge.exposeInMainWorld('zohriDesktop', {
   os: info.os,
   version: info.version,
   toggleFullscreen: () => ipcRenderer.send('zohri:fullscreen'),
-  setPlaying: (on) => ipcRenderer.send('zohri:playing', !!on)
+  setPlaying: (on) => ipcRenderer.send('zohri:playing', !!on),
+  // Film illisible par le navigateur : ffmpeg le convertit à la volée ({ base, duration, video, audio } ou null)
+  film: (url, ua) => ipcRenderer.invoke('zohri:film', { url: String(url), ua: ua ? String(ua) : '' }),
+  filmStop: () => ipcRenderer.send('zohri:filmstop')
 });

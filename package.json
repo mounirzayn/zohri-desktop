@@ -1,7 +1,7 @@
 {
   "name": "zohri-desktop",
   "productName": "Zohri IPTV",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Zohri IPTV pour Windows et Mac",
   "author": "Zohri",
   "main": "main.js",
@@ -12,7 +12,8 @@
     "dist:mac": "electron-builder --mac --publish never"
   },
   "dependencies": {
-    "node-machine-id": "1.1.12"
+    "node-machine-id": "1.1.12",
+    "ffmpeg-static": "5.2.0"
   },
   "devDependencies": {
     "electron": "44.9.3",
@@ -30,7 +31,8 @@
       "main.js",
       "preload.js",
       "offline.html",
-      "build/icon.png"
+      "build/icon.png",
+      "node_modules/ffmpeg-static/**"
     ],
     "artifactName": "Zohri-${os}-${arch}.${ext}",
     "win": {
@@ -65,10 +67,14 @@
       "category": "public.app-category.entertainment",
       "identity": "-",
       "artifactName": "Zohri-Mac.dmg",
-      "hardenedRuntime": false
+      "hardenedRuntime": false,
+      "x64ArchFiles": "**/node_modules/ffmpeg-static/**"
     },
     "dmg": {
       "title": "Zohri IPTV"
-    }
+    },
+    "asarUnpack": [
+      "node_modules/ffmpeg-static/**"
+    ]
   }
 }
