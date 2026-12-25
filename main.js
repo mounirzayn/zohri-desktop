@@ -41,8 +41,14 @@ let FFMPEG = '';
 try { FFMPEG = require('ffmpeg-static').replace('app.asar', 'app.asar.unpacked'); } catch {}
 const MEDIA_KEY = crypto.randomBytes(16).toString('hex');
 let mediaPort = 0;
+let filmAt = { ss: 0, start: 0 }; // début réel du film converti (vidéo recopiée : elle repart de l'image clé d'avant)
 let current = null; // un seul film à la fois : beaucoup d'abonnements n'acceptent qu'une connexion
 const okUrl = (u) => { try { return /^https?:$/.test(new URL(u).protocol); } catch { return false; } };
+// Sous-titres texte du film (SRT, ASS...) convertis en WebVTT dans un fichier temporaire, lu par l'app au fil de la lecture
+const fs = require('fs');
+const SUBS_FILE = path.join(os.tmpdir(), `zohri-subs-${process.pid}.vtt`);
+const TEXT_SUBS = /^(subrip|srt|ass|ssa|mov_text|webvtt|text|microdvd|subviewer|mpl2|jacosub|sami|realtext|stl)$/;
+const clearSubs = () => { try { fs.writeFileSync(SUBS_FILE, ''); } catch {} };
 const killCurrent = () => { if (current) { try { current.kill('SIGKILL'); } catch {} current = null; } };
 
 function probe(url, ua) {
@@ -58,7 +64,14 @@ function probe(url, ua) {
       const audio = [];
       const re = /Stream #0:\d+(?:\[[^\]]*\])?(?:\((\w+)\))?[^:]*: Audio: (\w+)/g;
       let m; while ((m = re.exec(err))) audio.push({ lang: m[1] || '', codec: m[2] });
-      resolve(v || audio.length ? { duration, video: v ? v[1] : '', audio } : null);
+      const subs = [];
+      const rs = /Stream #0:\d+(?:\[[^\]]*\])?(?:\((\w+)\))?[^:]*: Subtitle: (\w+)([^\n]*)/g;
+      let i = 0;
+      while ((m = rs.exec(err))) {
+        if (TEXT_SUBS.test(m[2])) subs.push({ index: i, lang: m[1] || '', codec: m[2], forced: /forced/i.test(m[3]) });
+        i++;
+      }
+      resolve(v || audio.length ? { duration, video: v ? v[1] : '', audio, subs } : null);
     };
     const t = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} }, 20000);
     p.stderr.on('data', (b) => { err += b.toString(); if (err.length > 200000) err = err.slice(-200000); });
@@ -70,7 +83,14 @@ function probe(url, ua) {
 function startMediaServer() {
   const srv = http.createServer((req, res) => {
     const q = new URL(req.url, 'http://127.0.0.1');
-    if (q.pathname !== '/film' || q.searchParams.get('k') !== MEDIA_KEY) { res.writeHead(404); return res.end(); }
+    if (q.searchParams.get('k') !== MEDIA_KEY) { res.writeHead(404); return res.end(); }
+    if (q.pathname === '/subs') {
+      let txt = '';
+      try { txt = fs.readFileSync(SUBS_FILE, 'utf8'); } catch {}
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' });
+      return res.end(JSON.stringify({ ss: filmAt.ss, start: filmAt.start, known: !!filmAt.known, vtt: txt }));
+    }
+    if (q.pathname !== '/film') { res.writeHead(404); return res.end(); }
     const url = q.searchParams.get('u') || '';
     if (!okUrl(url) || !FFMPEG) { res.writeHead(400); return res.end(); }
     const ss = Math.max(0, Number(q.searchParams.get('ss')) || 0);
@@ -78,19 +98,32 @@ function startMediaServer() {
     const full = q.searchParams.get('v') === 'h264';
     const hevc = q.searchParams.get('vc') === 'hevc';
     const ua = q.searchParams.get('ua') || PLAYER_UA;
+    const sub = q.searchParams.get('s');
+    const subIndex = sub !== null && sub !== '' ? Math.floor(Number(sub)) : -1;
     killCurrent();
-    const args = ['-hide_banner', '-nostdin', '-loglevel', 'error', '-user_agent', ua,
+    clearSubs();
+    filmAt = { ss, start: ss, known: full || ss === 0 };
+    const args = ['-hide_banner', '-nostdin', '-loglevel', full || ss === 0 ? 'error' : 'info', ...(full || ss === 0 ? [] : ['-debug_ts']), '-user_agent', ua,
       '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_on_network_error', '1', '-reconnect_delay_max', '5', '-rw_timeout', '20000000'];
     if (ss > 0) args.push('-ss', String(ss));
     args.push('-i', url, '-map', '0:v:0?', '-map', `0:a:${a}?`, '-sn', '-dn');
     if (full) args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p', '-g', '96');
     else { args.push('-c:v', 'copy'); if (hevc) args.push('-tag:v', 'hvc1'); }
     args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1');
+    // Deuxième sortie : les sous-titres choisis, en texte, au même rythme que le film
+    if (subIndex >= 0) args.push('-map', `0:s:${subIndex}?`, '-c:s', 'webvtt', '-flush_packets', '1', '-f', 'webvtt', '-y', SUBS_FILE);
     const p = spawn(FFMPEG, args, { windowsHide: true });
     current = p;
     res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' });
     p.stdout.pipe(res);
-    p.stderr.on('data', () => {});
+    let errBuf = '';
+    const at = filmAt;
+    p.stderr.on('data', (b) => {
+      if (at.known) return;
+      errBuf = (errBuf + b.toString()).slice(-4000);
+      const m = /demuxer -> ist_index:[\d:]+ type:video pkt_pts:\S+ pkt_pts_time:(-?[\d.]+)/.exec(errBuf);
+      if (m) { at.start = Math.max(0, Number(m[1])); at.known = true; errBuf = ''; }
+    });
     const stop = () => { try { p.kill('SIGKILL'); } catch {} if (current === p) current = null; };
     req.on('close', stop);
     p.on('close', () => { if (current === p) current = null; try { res.end(); } catch {} });
@@ -248,4 +281,4 @@ app.whenReady().then(() => {
   app.on('activate', () => { if (!win) createWindow(); });
 });
 app.on('window-all-closed', () => app.quit());
-app.on('will-quit', killCurrent);
+app.on('will-quit', () => { killCurrent(); try { fs.unlinkSync(SUBS_FILE); } catch {} });
