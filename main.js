@@ -43,6 +43,8 @@ const MEDIA_KEY = crypto.randomBytes(16).toString('hex');
 let mediaPort = 0;
 let filmAt = { ss: 0, start: 0 }; // début réel du film converti (vidéo recopiée : elle repart de l'image clé d'avant)
 let current = null; // un seul film à la fois : beaucoup d'abonnements n'acceptent qu'une connexion
+// ffmpeg n'ouvre que des adresses réseau : une playlist HLS piégée ne peut pas lui faire lire un fichier de l'ordinateur
+const NET_ONLY = 'http,https,tcp,tls,crypto,httpproxy';
 const okUrl = (u) => { try { return /^https?:$/.test(new URL(u).protocol); } catch { return false; } };
 // Sous-titres texte du film (SRT, ASS...) convertis en WebVTT dans un fichier temporaire, lu par l'app au fil de la lecture
 const fs = require('fs');
@@ -54,7 +56,7 @@ const killCurrent = () => { if (current) { try { current.kill('SIGKILL'); } catc
 function probe(url, ua) {
   return new Promise((resolve) => {
     if (!FFMPEG) return resolve(null);
-    const p = spawn(FFMPEG, ['-hide_banner', '-nostdin', '-user_agent', ua || PLAYER_UA, '-rw_timeout', '15000000', '-i', url], { windowsHide: true });
+    const p = spawn(FFMPEG, ['-hide_banner', '-nostdin', '-protocol_whitelist', NET_ONLY, '-user_agent', ua || PLAYER_UA, '-rw_timeout', '15000000', '-i', url], { windowsHide: true });
     let err = '';
     const done = () => {
       clearTimeout(t);
@@ -106,7 +108,7 @@ function startMediaServer() {
     const args = ['-hide_banner', '-nostdin', '-loglevel', full || ss === 0 ? 'error' : 'info', ...(full || ss === 0 ? [] : ['-debug_ts']), '-user_agent', ua,
       '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_on_network_error', '1', '-reconnect_delay_max', '5', '-rw_timeout', '20000000'];
     if (ss > 0) args.push('-ss', String(ss));
-    args.push('-i', url, '-map', '0:v:0?', '-map', `0:a:${a}?`, '-sn', '-dn');
+    args.push('-protocol_whitelist', NET_ONLY, '-i', url, '-map', '0:v:0?', '-map', `0:a:${a}?`, '-sn', '-dn');
     if (full) args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p', '-g', '96');
     else { args.push('-c:v', 'copy'); if (hevc) args.push('-tag:v', 'hvc1'); }
     args.push('-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1');
